@@ -77,8 +77,8 @@ public final class Ae2Support {
             }
             long h = 0;
             for (appeng.menu.me.common.GridInventoryEntry e : repo.getAllEntries()) {
-                // getWhat() = GenericStack（what + amount 参与 hashCode → 数量/种类变化都会反映）
                 h = h * 31 + e.getWhat().hashCode();
+                h = h * 31 + Long.hashCode(e.getStoredAmount());
             }
             return h;
         } catch (Exception t) {

@@ -6,7 +6,6 @@ import java.util.Optional;
 
 import com.cancan.emibettersynthesischain.Config;
 
-import dev.emi.emi.api.recipe.EmiPlayerInventory;
 import dev.emi.emi.api.recipe.EmiRecipe;
 import dev.emi.emi.api.stack.EmiIngredient;
 import dev.emi.emi.api.stack.EmiStack;
@@ -80,7 +79,7 @@ public final class TreeRenderer {
     }
 
     /** 命中结果：哪棵树、哪个物品、是否最终产物、标签解析到的具体物品（无则 null）。 */
-    public record Hit(int treeIndex, EmiIngredient content, boolean isGoal, EmiIngredient resolvedTo) {
+    public record Hit(int treeIndex, EmiIngredient content, boolean isGoal, EmiRecipe producer) {
     }
 
     /** 滚动条滑块矩形。 */
@@ -145,12 +144,11 @@ public final class TreeRenderer {
         EmiDrawContext ctx = EmiDrawContext.wrap(g);
         // 数量不交给 EMI 的 RENDER_AMOUNT（它只显示完整数字），改为自绘小字，支持大数字缩写（K / M）
         int baseFlags = EmiIngredient.RENDER_ICON;
-        // 拥有量检测共用一个库存快照（每 Placed 每帧重建快照是渲染热点，合成量大时卡顿）
-        EmiPlayerInventory invSnap = CraftInventory.currentScreenInventory();
+        CraftInventory.Snapshot invSnap = InternalHelperImpl.INSTANCE.treeInventory();
 
         drawDecor(g, px, pw, trees, placed);
         for (Placed p : placed) {
-            if (p.y() > py + ph) {
+            if (p.y() + ICON <= py || p.y() >= py + ph) {
                 continue;
             }
             // 悬停树时：材料不足的节点叠红色（可在 EMI 设置页关闭）；未知节点不标红（需求 16 中立项）
@@ -204,7 +202,7 @@ public final class TreeRenderer {
             // 同样 z=200 防止被物品图标深度测试剔除。未知节点不显示假数量（需求 16）。
             if (p.kind() != Kind.GOAL && !(p.content() instanceof FluidEmiStack) && !p.unknown()) {
                 try {
-                    long owned = CraftInventory.count(invSnap, p.content());
+                    long owned = invSnap.count(p.content());
                     if (owned < amt) {
                         float sc = numberScale();
                         Font font = Minecraft.getInstance().font;
@@ -258,7 +256,7 @@ public final class TreeRenderer {
 
     /** tooltip 明细（追加在 EMI 原版 tooltip 下方）：需要量、拥有量（不足红字）、产出配方、可合成性。
      *  需求 16：未知节点显示中立项（需要量照显 + "无可用库存" + "未知产物（不可自动合成）"）。 */
-    private static void appendDetailLines(List<Component> lines, Placed p, EmiPlayerInventory invSnap) {
+    private static void appendDetailLines(List<Component> lines, Placed p, CraftInventory.Snapshot invSnap) {
         try {
             long need = p.content().getAmount();
             boolean fluid = p.content() instanceof FluidEmiStack;
@@ -266,7 +264,7 @@ public final class TreeRenderer {
                 lines.add(Component.literal("需要: " + (fluid ? formatFluidAmount(need) : formatItemAmount(need))));
             }
             if (!fluid && p.kind() != Kind.GOAL && !p.unknown()) {
-                long owned = CraftInventory.count(invSnap, p.content());
+                long owned = invSnap.count(p.content());
                 lines.add(owned < need
                         ? Component.literal("拥有: " + formatItemAmount(owned) + "（不足）")
                                 .withStyle(s -> s.withColor(0xFFFF5555))
@@ -452,13 +450,13 @@ public final class TreeRenderer {
 
     /** 命中测试：返回鼠标位置对应的树/物品。 */
     public static Hit hitTest(int px, int py, int pw, int ph, List<TreeData> trees, int mx, int my) {
-        if (trees == null || trees.isEmpty()) {
+        if (trees == null || trees.isEmpty() || mx < px || mx >= px + pw || my < py || my >= py + ph) {
             return null;
         }
         int scroll = TreeMode.getScroll();
         for (Placed p : layout(px, py, pw, trees, scroll)) {
             if (mx >= p.x() && mx < p.x() + ICON && my >= p.y() && my < p.y() + ICON) {
-                return new Hit(p.treeIndex(), p.content(), p.kind() == Kind.GOAL, p.resolvedTo());
+                return new Hit(trees.get(p.treeIndex()).sourceIndex(), p.content(), p.kind() == Kind.GOAL, p.producer());
             }
         }
         return null;

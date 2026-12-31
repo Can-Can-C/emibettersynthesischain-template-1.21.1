@@ -25,6 +25,7 @@ import dev.emi.emi.api.stack.EmiIngredient;
  * S 总材料照常计入。</p>
  */
 public record TreeData(
+        int sourceIndex,
         TreeItem goal,
         List<TreeItem> leafTotal,
         List<TreeItem> directInputs,

@@ -32,3 +32,20 @@ dependencies {
     def pbJar = files(rootProject.file('libs/productivebees-1.21.1-13.13.3.jar'))
     compileOnly pbJar
 }
+
+// 仅依赖 JDK 的回归用例，直接运行生产代码，无需启动游戏或加载可选 mod。
+sourceSets {
+    regression {
+        compileClasspath = sourceSets.main.output
+        runtimeClasspath = output + compileClasspath
+    }
+}
+
+def craftingRegression = tasks.register('craftingRegression', JavaExec) {
+    classpath = sourceSets.regression.runtimeClasspath
+    mainClass = 'com.cancan.emibettersynthesischain.client.CraftingRegression'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+tasks.named('check') {
+    dependsOn craftingRegression
+}

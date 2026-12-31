@@ -1,11 +1,12 @@
 package com.cancan.emibettersynthesischain.client;
 
+import static com.cancan.emibettersynthesischain.client.CraftInventory.key;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -14,7 +15,6 @@ import com.cancan.emibettersynthesischain.Config;
 import com.cancan.emibettersynthesischain.EMIBettersynthesischain;
 
 import dev.emi.emi.api.EmiApi;
-import dev.emi.emi.api.recipe.EmiPlayerInventory;
 import dev.emi.emi.api.recipe.EmiRecipe;
 import dev.emi.emi.api.recipe.EmiRecipeManager;
 import dev.emi.emi.api.stack.EmiIngredient;
@@ -29,7 +29,6 @@ import dev.emi.emi.config.SidebarType;
 import dev.emi.emi.screen.EmiScreenManager;
 import dev.emi.emi.screen.RecipeScreen;
 import net.minecraft.client.Minecraft;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -52,11 +51,9 @@ public class InternalHelperImpl implements IEmiInternal {
 
     private List<TreeData> treeCache;
     private int lastBoMHash = Integer.MIN_VALUE;
-    private int lastInvHash = Integer.MIN_VALUE;
+    private final InventoryRefresh inventoryRefresh = new InventoryRefresh();
     private int boMCheckCounter = 0;
-    private int invCheckCounter = 0;
-    /** 树重建时构建一次的库存快照：hasEnough/canObtain 全部复用，避免每次计数重建快照（性能热点）。 */
-    private EmiPlayerInventory invSnapshot;
+    private CraftInventory.Snapshot invSnapshot;
 
     private InternalHelperImpl() {
     }
@@ -207,13 +204,16 @@ public class InternalHelperImpl implements IEmiInternal {
     }
 
     @Override
+    public CraftInventory.Snapshot treeInventory() {
+        return invSnapshot;
+    }
+
+    @Override
     public List<TreeData> buildTrees() {
         maybeRefreshOnBoMChange();
         maybeRefreshOnInventoryChange();
         if (treeCache == null || TreeManager.INSTANCE.isDirty()) {
-            // 树重建时刷新一次库存快照：hasEnough/canObtain 全部用同一快照，
-            // 避免每个节点每次计数都重建 EmiPlayerInventory（合成量大时是主要卡顿源）。
-            invSnapshot = CraftInventory.currentScreenInventory();
+            invSnapshot = new CraftInventory.Snapshot(CraftInventory.currentScreenInventory());
             // 每树独立"单次合成数量"（各自调数量互不影响；数量变化后 setAmount 已 markDirty 重建）
             List<TreeData> trees = new ArrayList<>();
             for (int i = 0; i < TreeManager.INSTANCE.size(); i++) {
@@ -222,14 +222,13 @@ public class InternalHelperImpl implements IEmiInternal {
                 try {
                     // 树显示：普通物品原样；Productive Bees 蜜蜂（持久化为蜂笼）→ buildTree 内用
                     // 配方输出的原始蜜蜂 EmiStack 显示（原版 EMI 同路径，渲染蜜蜂本体）
-                    TreeData tree = buildTree(EmiStack.of(item), TreeManager.INSTANCE.getRecipeId(i),
+                    TreeData tree = buildTree(i, EmiStack.of(item), TreeManager.INSTANCE.getRecipeId(i),
                             TreeManager.INSTANCE.getAmount(i));
                     if (tree != null && !tree.isEmpty()) {
                         trees.add(tree);
                     }
                 } catch (Exception e) {
                     EMIBettersynthesischain.LOGGER.warn("EBS skip tree {}: {}", item, e.toString());
-                    e.printStackTrace();
                 }
             }
             treeCache = trees;
@@ -255,51 +254,40 @@ public class InternalHelperImpl implements IEmiInternal {
         }
     }
 
-    /** 玩家背包变化（或打开/关闭工作台等换菜单）时刷新树缓存（标红"能否获得"用最新状态）。
-     *  <p>除玩家背包 36 格外，还会检测：当前容器菜单**槽位内容**（背包等容器内挪动/存取）与
-     *  **AE 网络存储**（AE 合成终端，走 {@link Ae2Support#networkSignature}）——否则只在 AE/背包
-     *  里动存储、玩家背包没变时，树标红/可合成判定停留在旧快照（"存储物读取不准"根因）。</p> */
     private void maybeRefreshOnInventoryChange() {
+        Player player = Minecraft.getInstance().player;
+        if (player == null) {
+            return;
+        }
         try {
-            Player player = Minecraft.getInstance().player;
-            if (player == null) {
-                return;
-            }
-            int hash = 0;
-            // 背包 hash 每 5 tick 算一次（0.25s 微延迟，避免每帧 36 格组件哈希）；菜单类名每帧
-            // （打开/关闭工作台等容器切换要即时触发标红刷新）
-            if (++invCheckCounter % 5 == 0) {
-                for (ItemStack s : player.getInventory().items) {
-                    if (!s.isEmpty()) {
-                        // 组件感知：用 hashItemAndComponents（含 NBT），区分同 item 不同组件（药水/时长/附魔）
-                        hash = hash * 31 + ItemStack.hashItemAndComponents(s);
-                        hash = hash * 31 + s.getCount();
-                    }
-                }
-                // 当前容器菜单的槽位内容（背包本体等）：容器内挪动/存取物品、合成格变化也触发刷新
-                AbstractContainerMenu menu = player.containerMenu;
-                if (menu != null) {
-                    for (Slot slot : menu.slots) {
-                        ItemStack s = slot.getItem();
-                        if (!s.isEmpty()) {
-                            hash = hash * 31 + ItemStack.hashItemAndComponents(s);
-                            hash = hash * 31 + s.getCount();
-                        }
-                    }
-                }
-                // AE 网络存储（仅合成终端，非 AE 返回 0）：网络条目增减/数量变化触发刷新
-                hash = hash * 31 + Long.hashCode(Ae2Support.networkSignature());
-            }
-            // 3×3 标红依赖"是否打开工作台界面"，菜单切换也触发刷新
-            hash = hash * 31 + (player.containerMenu == null ? 0
-                    : player.containerMenu.getClass().getName().hashCode());
-            if (hash != lastInvHash) {
-                lastInvHash = hash;
+            AbstractContainerMenu menu = player.containerMenu;
+            if (inventoryRefresh.changed(player.tickCount, System.identityHashCode(menu),
+                    Config.TREE_AE_STORAGE_CHECK.get(), () -> inventorySignature(player, menu))) {
                 TreeManager.INSTANCE.markDirty();
             }
-        } catch (Exception e) {
-            // 忽略：下次再试
+        } catch (RuntimeException ignored) {
+            // 模组菜单正在切换，下次重新采样。
         }
+    }
+
+    private static int inventorySignature(Player player, AbstractContainerMenu menu) {
+        int hash = 1;
+        for (ItemStack s : player.getInventory().items) {
+            hash = appendStack(hash, s);
+        }
+        if (menu != null) {
+            for (Slot slot : menu.slots) {
+                if (slot.container != player.getInventory()) {
+                    hash = appendStack(hash, slot.getItem());
+                }
+            }
+        }
+        return hash * 31 + Long.hashCode(Ae2Support.networkSignature());
+    }
+
+    private static int appendStack(int hash, ItemStack stack) {
+        return stack.isEmpty() ? hash * 31 : (hash * 31 + ItemStack.hashItemAndComponents(stack)) * 31
+                + stack.getCount();
     }
 
     /**
@@ -309,7 +297,7 @@ public class InternalHelperImpl implements IEmiInternal {
      * excess = produced - need（&gt;0 即副产物）。目标节点 amount = 配方单次输出量 × 目标份数
      * （需求 13：单次合成数量 N，树按 N 倍展示材料与最终产物）。</p>
      */
-    private TreeData buildTree(EmiIngredient goalIng, ResourceLocation goalRecipeId, long targetAmount) {
+    private TreeData buildTree(int sourceIndex, EmiIngredient goalIng, ResourceLocation goalRecipeId, long targetAmount) {
         if (goalIng == null || goalIng.isEmpty()) {
             return null;
         }
@@ -346,7 +334,8 @@ public class InternalHelperImpl implements IEmiInternal {
             if (outputPerCraft <= 0) {
                 continue;
             }
-            long newBatch = ceilDiv(agg.need, outputPerCraft);
+            long owned = agg.depth == 0 ? 0 : invSnapshot.count(agg.content);
+            long newBatch = CraftingRules.batches(agg.need - owned, outputPerCraft);
             if (newBatch == agg.batch) {
                 continue;
             }
@@ -357,8 +346,8 @@ public class InternalHelperImpl implements IEmiInternal {
             if (agg.recipe != null) {
                 forbidden.add(agg.recipe);
             }
-            for (EmiIngredient input : agg.recipe.getInputs()) {
-                addNeed(aggs, queue, input, input.getAmount() * deltaBatch, agg.depth + 1, forbidden);
+            for (var input : invSnapshot.requirements(agg.recipe)) {
+                addNeed(aggs, queue, input.ingredient(), input.amount() * deltaBatch, agg.depth + 1, forbidden);
             }
         }
 
@@ -366,28 +355,14 @@ public class InternalHelperImpl implements IEmiInternal {
         if (goalAgg == null || goalAgg.need <= 0) {
             return null;
         }
-        long goalOutput = outputAmount(goalAgg.recipe, goalAgg.content);
-        if (goalOutput <= 0) {
-            goalOutput = Math.max(1, goalAgg.need);
-        }
-        // 目标显示：单批输出量 × 目标份数（N 个最终产物）
+        // N 是目标件数，批次数向上取整。
         EmiIngredient goalDisp = goalAgg.content.copy().setAmount(Math.max(1, target));
 
         // 直接输入行（目标配方输入，同材料聚合，amount = 配方消耗量 × 目标批次）
         List<EmiIngredient> directInputs = new ArrayList<>();
         if (goalAgg.recipe != null) {
-            Map<String, EmiIngredient> seen = new LinkedHashMap<>();
-            Map<String, Long> amounts = new LinkedHashMap<>();
-            for (EmiIngredient input : goalAgg.recipe.getInputs()) {
-                if (input.isEmpty()) {
-                    continue;
-                }
-                String k = key(input);
-                seen.putIfAbsent(k, input);
-                amounts.merge(k, input.getAmount() * goalAgg.batch, Long::sum);
-            }
-            for (String k : seen.keySet()) {
-                directInputs.add(seen.get(k).copy().setAmount(amounts.get(k)));
+            for (var input : invSnapshot.requirements(goalAgg.recipe)) {
+                directInputs.add(input.ingredient().copy().setAmount(input.amount() * goalAgg.batch));
             }
         }
 
@@ -423,7 +398,7 @@ public class InternalHelperImpl implements IEmiInternal {
                 continue;
             }
             long produced = agg.batch * outputAmount(agg.recipe, agg.content);
-            long excess = produced - agg.need;
+            long excess = produced - Math.max(0, agg.need - invSnapshot.count(agg.content));
             if (excess > 0) {
                 byproducts.add(agg.content.copy().setAmount(excess));
             }
@@ -432,13 +407,13 @@ public class InternalHelperImpl implements IEmiInternal {
         // 封装为 TreeItem（标红：能否获得该节点——自身够或可由工作台链式合成，含标签成员/3×3 需工作台）
         // 目标节点按 N 份判断能否获得（goalAgg.need = 目标份数）
         TreeData.TreeItem goalItem = new TreeData.TreeItem(goalDisp,
-                canObtain(goalDisp, goalAgg.need, goalAgg.recipe, 0, new HashSet<>()), resolvedToFor(goalAgg),
+                canObtain(goalDisp, goalAgg.need, goalAgg.recipe, true), resolvedToFor(goalAgg),
                 goalAgg.recipe, resolveStateOf(goalAgg.recipe, goalDisp));
         List<TreeData.TreeItem> directItems = new ArrayList<>();
         for (EmiIngredient input : directInputs) {
             Agg agg = aggs.get(key(input));
             directItems.add(new TreeData.TreeItem(input,
-                    canObtain(input, input.getAmount(), agg == null ? null : agg.recipe, 0, new HashSet<>()),
+                    canObtain(input, input.getAmount(), agg == null ? null : agg.recipe, false),
                     resolvedToFor(agg), agg == null ? null : agg.recipe,
                     resolveStateOf(agg == null ? null : agg.recipe, input)));
         }
@@ -448,7 +423,7 @@ public class InternalHelperImpl implements IEmiInternal {
             for (EmiIngredient ing : row) {
                 Agg agg = aggs.get(key(ing));
                 items.add(new TreeData.TreeItem(ing,
-                        canObtain(ing, ing.getAmount(), agg == null ? null : agg.recipe, 0, new HashSet<>()),
+                        canObtain(ing, ing.getAmount(), agg == null ? null : agg.recipe, false),
                         resolvedToFor(agg), agg == null ? null : agg.recipe,
                         resolveStateOf(agg == null ? null : agg.recipe, ing)));
             }
@@ -464,7 +439,7 @@ public class InternalHelperImpl implements IEmiInternal {
                 continue; // 跳过目标与中间产物（非叶）
             }
             leafTotal.add(new TreeData.TreeItem(agg.content.copy().setAmount(Math.max(1, agg.need)),
-                    true, // 叶节点 = 库存已足可提供
+                    hasEnough(agg.content, agg.need),
                     resolvedToFor(agg), null, // 叶节点无产出配方
                     resolveStateOf(null, agg.content)));
         }
@@ -477,7 +452,7 @@ public class InternalHelperImpl implements IEmiInternal {
             return key(a.content()).compareTo(key(b.content()));
         });
 
-        return new TreeData(goalItem, leafTotal, directItems, rowItems, byproducts);
+        return new TreeData(sourceIndex, goalItem, leafTotal, directItems, rowItems, byproducts);
     }
 
     /** 当前屏幕库存中该材料数量是否达到所需量（材料节点标红依据；跟随当前界面，如 AE2 终端=网络+背包）。 */
@@ -496,17 +471,11 @@ public class InternalHelperImpl implements IEmiInternal {
                 // Productive Bees 蜜蜂（虚拟 BeeEmiStack，getItemStack 空）：**可计数**（蜂笼等价）——
                 // 不能走"空视为足够"分支，否则恒判库存够 → 永不拆解（"无法拆分"根因）
                 if (ProductiveBeesSupport.isBeeEmiStack(stacks.get(0))) {
-                    long owned = invSnapshot != null ? CraftInventory.count(invSnapshot, content)
-                            : CraftInventory.count(content);
-                    return owned >= amount;
+                    return invSnapshot.count(content) >= amount;
                 }
                 return true; // 流体/空物品：不可计数，视为足够
             }
-            if (invSnapshot != null) {
-                // 树构建期间：复用本次重建的统一快照（避免每个节点每次重建）
-                return CraftInventory.count(invSnapshot, content) >= amount;
-            }
-            return CraftInventory.hasEnough(content, amount);
+            return invSnapshot.count(content) >= amount;
         } catch (Exception e) {
             // 无法确认足够时按"不足"处理（标红保守），不再掩盖错误静默放行
             return false;
@@ -571,13 +540,23 @@ public class InternalHelperImpl implements IEmiInternal {
      */
     private static final int CAN_OBTAIN_MAX_DEPTH = 8;
 
+    private boolean canObtain(EmiIngredient content, long amount, EmiRecipe preferred, boolean goal) {
+        // 目标数量是要新合成的件数，已有成品不能抵扣。其余节点优先使用现有库存。
+        return canObtain(content, amount, preferred, 0, new HashSet<>(), new CraftingRules.Stock(), goal);
+    }
+
     private boolean canObtain(EmiIngredient content, long amount, EmiRecipe preferred, int depth,
-            Set<EmiRecipe> ancestors) {
+            Set<EmiRecipe> ancestors, CraftingRules.Stock stock, boolean goal) {
         if (depth > CAN_OBTAIN_MAX_DEPTH) {
             return false;
         }
-        if (hasEnough(content, amount)) {
-            return true; // 自身数量足够
+        if (!goal && resolveStateOf(null, content) == TreeData.ResolveState.LEAF_UNKNOWABLE) {
+            return true;
+        }
+        String id = key(content);
+        long missing = goal ? amount : stock.consume(id, invSnapshot.count(content), amount);
+        if (missing == 0) {
+            return true;
         }
         for (ProducerEntry producer : producersOf(content, preferred)) {
             EmiRecipe r = producer.recipe();
@@ -587,20 +566,18 @@ public class InternalHelperImpl implements IEmiInternal {
             if (!producer.is2x2() && !hasCraftingMenuOpen()) {
                 continue; // 中间 3×3 需打开工作台界面
             }
-            long batches = ceilDiv(amount, producer.perBatch());
+            long batches = CraftingRules.batches(missing, producer.perBatch());
             ancestors.add(r);
             boolean ok = true;
-            for (EmiIngredient input : r.getInputs()) {
-                if (input.isEmpty()) {
-                    continue;
-                }
-                if (!canObtain(input, input.getAmount() * batches, null, depth + 1, ancestors)) {
+            for (var input : invSnapshot.requirements(r)) {
+                if (!canObtain(input.ingredient(), input.amount() * batches, null, depth + 1, ancestors, stock, false)) {
                     ok = false;
                     break;
                 }
             }
             ancestors.remove(r);
             if (ok) {
+                stock.credit(id, batches * producer.perBatch() - missing);
                 return true;
             }
         }
@@ -618,8 +595,10 @@ public class InternalHelperImpl implements IEmiInternal {
      */
     private List<ProducerEntry> producersOf(EmiIngredient content, EmiRecipe preferred) {
         List<ProducerEntry> out = new ArrayList<>();
-        if (preferred != null && isWorkbenchRecipe(preferred)) {
-            out.add(new ProducerEntry(preferred, outputAmount(preferred, content), is2x2Recipe(preferred)));
+        if (preferred != null) {
+            if (isWorkbenchRecipe(preferred)) {
+                out.add(new ProducerEntry(preferred, outputAmount(preferred, content), is2x2Recipe(preferred)));
+            }
             return out;
         }
         try {
@@ -698,7 +677,6 @@ public class InternalHelperImpl implements IEmiInternal {
             agg.path = new HashSet<>(forbidden);
             aggs.put(key, agg);
         } else {
-            long oldNeed = agg.need;
             agg.need += delta;
             agg.depth = Math.min(agg.depth, depth);
             // 解叶子化：原来是叶子（recipe==null），但累加后总需要量已超过库存 → 重新找配方并展开
@@ -734,15 +712,12 @@ public class InternalHelperImpl implements IEmiInternal {
             return -1;
         }
         String k = key(agg.content);
-        long total = 0;
-        boolean found = false;
-        for (EmiIngredient input : goalAgg.recipe.getInputs()) {
-            if (key(input).equals(k)) {
-                total += input.getAmount() * goalAgg.batch;
-                found = true;
+        for (var input : invSnapshot.requirements(goalAgg.recipe)) {
+            if (key(input.ingredient()).equals(k)) {
+                return input.amount() * goalAgg.batch;
             }
         }
-        return found ? total : -1;
+        return -1;
     }
 
     /** 配方产出该材料的单次数量；无配方时返回 0。标签内容：输出为其成员时也算匹配。 */
@@ -802,7 +777,7 @@ public class InternalHelperImpl implements IEmiInternal {
                 EmiRecipeManager m = EmiApi.getRecipeManager();
                 if (m != null) {
                     EmiRecipe r = m.getRecipe(goalRecipeId);
-                    if (r != null && !isReverse(r, goal)) {
+                    if (r != null && outputAmount(r, goal) > 0 && !isReverse(r, goal)) {
                         return r;
                     }
                 }
@@ -885,46 +860,6 @@ public class InternalHelperImpl implements IEmiInternal {
         } catch (Exception ignored) {
         }
         return false;
-    }
-
-    /** 材料去重键：标签用 tag:id；物品/流体用其资源 id + 组件哈希（区分不同 NBT 物品如药水）。
-     *  Productive Bees 蜜蜂（虚拟 BeeEmiStack 或蜂笼物品）统一用 {@code bee:<品种>}——不同品种分开。 */
-    private String key(EmiIngredient content) {
-        if (content == null) {
-            return "";
-        }
-        if (content instanceof TagEmiIngredient tag) {
-            ResourceLocation loc = tag.key.location();
-            return loc == null ? "tag:?" : "tag:" + loc;
-        }
-        List<EmiStack> stacks = content.getEmiStacks();
-        if (stacks.isEmpty()) {
-            return "";
-        }
-        EmiStack first = stacks.get(0);
-        // Productive Bees 蜜蜂品种 EmiStack（getItemStack 空）
-        ResourceLocation beeType = ProductiveBeesSupport.beeTypeOf(first);
-        if (beeType != null) {
-            return "bee:" + beeType;
-        }
-        ResourceLocation id = first.getId();
-        String base = id == null ? "" : id.toString();
-        ItemStack item = first.getItemStack();
-        if (item != null && !item.isEmpty()) {
-            // 蜂笼物品（装 Productive Bees 蜜蜂）→ 与蜜蜂品种同 key
-            ResourceLocation cageBee = ProductiveBeesSupport.beeTypeOfStack(item);
-            if (cageBee != null) {
-                return "bee:" + cageBee;
-            }
-            // 同 id 不同组件（不同药水/时长/附魔）分开，避免自环死循环。
-            // 必须用 hashItemAndComponents（含组件），不能用 item.hashCode()（身份哈希，每次不同）
-            return base + "#" + Integer.toHexString(ItemStack.hashItemAndComponents(item));
-        }
-        return base;
-    }
-
-    private static long ceilDiv(long a, long b) {
-        return b <= 0 ? a : (a + b - 1) / b;
     }
 
     private ItemStack firstStack(EmiIngredient ingredient) {

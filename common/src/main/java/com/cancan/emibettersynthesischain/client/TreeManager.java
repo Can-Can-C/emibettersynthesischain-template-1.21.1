@@ -40,7 +40,7 @@ public class TreeManager {
 
     private final List<ItemStack> items = new ArrayList<>();
     private final List<ResourceLocation> recipeIds = new ArrayList<>();
-    /** 每条目的"单次合成数量"（仅会话内，默认 1，范围 1-999，重启回 1；每树独立）。 */
+    /** 各树独立保存，默认 1，范围 1-999。 */
     private final List<Integer> amounts = new ArrayList<>();
     private final List<String> pending = new ArrayList<>();
     private boolean dirty = true;
@@ -71,7 +71,7 @@ public class TreeManager {
         return index >= 0 && index < amounts.size() ? amounts.get(index) : 1;
     }
 
-    /** 设置该树的"单次合成数量"（1-999，会话内；落盘）。 */
+    /** 设置该树的单次合成数量并保存。 */
     public void setAmount(int index, int amount) {
         resolvePending();
         if (index < 0 || index >= amounts.size()) {
@@ -106,12 +106,15 @@ public class TreeManager {
         if (stack == null || stack.isEmpty()) {
             return;
         }
+        resolvePending();
         ItemStack copy = stack.copy();
         copy.setCount(1);
         for (int i = 0; i < items.size(); i++) {
             if (ItemStack.isSameItemSameComponents(items.get(i), copy)) {
-                if (recipeId != null) {
-                    recipeIds.set(i, recipeId); // 刷新目标配方
+                if (recipeId != null && !recipeId.equals(recipeIds.get(i))) {
+                    recipeIds.set(i, recipeId);
+                    dirty = true;
+                    save();
                 }
                 EMIBettersynthesischain.LOGGER.info("EBS tree item already present: {}", copy);
                 return;
@@ -130,6 +133,7 @@ public class TreeManager {
         if (stack == null || stack.isEmpty()) {
             return false;
         }
+        resolvePending();
         for (ItemStack existing : items) {
             if (ItemStack.isSameItemSameComponents(existing, stack)) {
                 return true;
@@ -142,6 +146,7 @@ public class TreeManager {
         if (stack == null || stack.isEmpty()) {
             return false;
         }
+        resolvePending();
         for (int i = 0; i < items.size(); i++) {
             if (ItemStack.isSameItemSameComponents(items.get(i), stack)) {
                 ItemStack removed = items.remove(i);
@@ -171,6 +176,8 @@ public class TreeManager {
     public void load() {
         items.clear();
         recipeIds.clear();
+        amounts.clear();
+        dirty = true;
         pending.clear();
         resolved = false;
         Path file = dataFile();
