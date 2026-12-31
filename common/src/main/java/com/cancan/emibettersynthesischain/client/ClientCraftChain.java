@@ -19,7 +19,6 @@ import dev.emi.emi.bom.BoM;
 import dev.emi.emi.registry.EmiRecipeFiller;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
-import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
@@ -37,9 +36,6 @@ import net.minecraft.world.item.crafting.RecipeHolder;
  */
 public final class ClientCraftChain {
     private static final int MAX_STEPS = 128;
-    private static final int RESULT_RETRY = 10;
-    /** 批量前瞻上限：中间产物一次攒够最多多少批目标材料再连续合成目标（V 定量大时也按批循环攒料）。 */
-    private static final int MAX_BATCH_LOOKAHEAD = 16;
     private static ClientCraftChain active;
 
     private final EmiRecipe goalRecipe;
@@ -55,12 +51,11 @@ public final class ClientCraftChain {
     private EmiRecipe currentRecipe;
     private boolean currentIsGoal;
     private int countdown;
-    private int retries;
+    private CraftInventory.Snapshot inventory;
     private int steps;
     /** 目标产物剩余需求数量（V 定量：每合成一批目标减掉该批输出量，≤0 即停）。 */
     private long remainingTarget;
-    /** 本次取走的目标产物**实际增量**（AE2 CRAFT_SHIFT 一次可能合成一组；CRAFT_ITEM = 单批输出量）。 */
-    private long lastOutputGain = 1;
+    private OutputProgress progress;
     /** 上次合成的中间产物配方（批量攒料复用：仍缺则继续合成，不切换配方）。 */
     private EmiRecipe lastProducer;
     /** 放回点击发出的时间戳（毫秒）：AE2 光标同步慢，点击后光标仍显示 held → 冷却窗口内视作
@@ -69,9 +64,6 @@ public final class ClientCraftChain {
     private static final long PLACE_SYNC_MS = 2000;
     private Phase phase;
     private boolean done;
-    /** 取走产物验证：记录本次要取的结果与取走前的背包数量（模组界面 output.hasItem 可能不刷新）。 */
-    private ItemStack pendingResult;
-    private long pendingBefore;
 
     private enum Phase { SHOW, GAP }
 
@@ -162,10 +154,9 @@ public final class ClientCraftChain {
             done = true;
             return;
         }
+        inventory = new CraftInventory.Snapshot(CraftInventory.current(goalRecipe));
         EmiRecipe recipe = pickNext();
         if (recipe == null) {
-            com.cancan.emibettersynthesischain.EMIBettersynthesischain.LOGGER.info(
-                    "EBS step: pickNext null (goal={}, remaining={})", goalRecipe.getId(), remainingTarget);
             // 区分失败原因：存在非工作台默认配方（熔炉/锻造/机器等，链条不支持）→ 专有提示；
             // 目标含不可计数输入 → "未知产物"提示（需求 16）
             fail(!force, hasNonWorkbenchDefault() ? "该配方无法在工作台内进行"
@@ -175,8 +166,6 @@ public final class ClientCraftChain {
         }
         currentRecipe = recipe;
         currentIsGoal = (recipe == goalRecipe);
-        com.cancan.emibettersynthesischain.EMIBettersynthesischain.LOGGER.info(
-                "EBS step: pickNext={} isGoal={} steps={}", recipe.getId(), currentIsGoal, steps);
         // 硬检查：链条只合成**工作台配方**（pickNext 的中间产物也过滤了，这里是防御）。
         // 非工作台配方（如默认熔炉）放不进合成格，直接停止提示。
         if (!isWorkbenchRecipe(recipe)) {
@@ -207,7 +196,7 @@ public final class ClientCraftChain {
             return;
         }
         steps++;
-        retries = 0;
+        progress = new OutputProgress();
         phase = Phase.SHOW;
         countdown = showTicks();
     }
@@ -258,67 +247,60 @@ public final class ClientCraftChain {
         return false;
     }
 
-    /** 显示结束：取走结果（QUICK_MOVE/PICKUP/handler.craft），用**背包产物数量增加**验证取走成功
-     *  （模组界面 output.hasItem 可能恒 true 不刷新，不能依赖它判断完成）。 */
+    /** 结果槽可能迟于放料包更新。没有确认本步产物入库时，不能扣减目标。 */
     private void onShowEnd() {
         Slot output = handler.getOutputSlot(menu);
-        // 1) 有待验证的取走 → 先查背包数量是否增加（取走成功）
-        if (pendingResult != null) {
-            // 取产物可能把产物留在光标（AE2 CRAFT_ITEM / PICKUP 阶段）：先放回背包再验证
-            boolean carried = !menu.getCarried().isEmpty();
-            if (carried) {
-                boolean placed = placeCursorIntoInventory();
-                com.cancan.emibettersynthesischain.EMIBettersynthesischain.LOGGER.info(
-                        "EBS onShowEnd: carried={} placed={} after={}", carried, placed,
-                        menu.getCarried().isEmpty() ? "empty" : "still-held");
-                if (!placed) {
-                    cursorFullStop();
-                    return;
-                }
-            }
-            long now = CraftInventory.count(EmiStack.of(pendingResult));
-            if (now > pendingBefore) {
-                // 记录本次目标产物实际增量（CRAFT_SHIFT 一次可能合成一组 → remainingTarget 按实际扣）
-                lastOutputGain = now - pendingBefore;
-                com.cancan.emibettersynthesischain.EMIBettersynthesischain.LOGGER.info(
-                        "EBS onShowEnd: gained={}", lastOutputGain);
-                pendingResult = null;
-                afterOutputTaken(output);
+        var outputs = currentRecipe.getOutputs();
+        if (outputs.isEmpty() || outputs.get(0).getItemStack().isEmpty()) {
+            fail(true, "无法确认合成产物");
+            done = true;
+            return;
+        }
+        ItemStack expected = outputs.get(0).getItemStack();
+        if (!menu.getCarried().isEmpty() && !placeCursorIntoInventory()) {
+            cursorFullStop();
+            return;
+        }
+        boolean matches = output != null && output.hasItem()
+                && ItemStack.isSameItemSameComponents(output.getItem(), expected);
+        boolean terminal = Ae2Support.isCraftingTermMenu(menu);
+        long owned = terminal ? playerCount(expected) : CraftInventory.count(EmiStack.of(expected));
+        switch (progress.observe(matches, owned)) {
+            case TAKE -> takeOutput(output, 0);
+            case CONFIRMED -> {
+                afterOutputTaken(output, progress.gain());
                 return;
             }
-            if (retries++ >= RESULT_RETRY) {
-                pendingResult = null;
+            case TIMEOUT -> {
                 clearCursorIfHeld();
-                fail(true, "无法取走合成产物");
+                fail(true, "等待合成产物超时，已停止");
                 done = true;
                 return;
             }
-            // 未增加（同步延迟或需再取）→ 若 output 仍有货则再取一次
-            if (output != null && output.hasItem()) {
-                takeOutput(output);
+            case WAIT -> {
+                // AE2 的 action 不可重复；其他模组槽仅在验证未通过时各尝试一次兼容方式。
+                int stage = progress.fallbackStage();
+                if (!terminal && !(menu instanceof RecipeBookMenu) && matches && stage > 0
+                        && menu.getCarried().isEmpty()) {
+                    takeOutput(output, stage);
+                }
             }
-            phase = Phase.SHOW;
-            countdown = resultRetryTicks();
-            return;
         }
-        // 2) 无待验证：output 有货 → 发起取走并记录基线
-        if (output != null && output.hasItem()) {
-            pendingResult = output.getItem().copy();
-            pendingBefore = CraftInventory.count(EmiStack.of(pendingResult));
-            takeOutput(output);
-            if (done) {
-                return;
-            }
-            phase = Phase.SHOW;
-            countdown = resultRetryTicks();
-            return;
-        }
-        // 3) 无待验证且 output 空 → 正常进入下一步/目标处理
-        afterOutputTaken(output);
+        countdown = resultRetryTicks();
     }
 
-    /** 取走成功后的处理：目标步提示/定量停；中间步进入 GAP 继续。 */
-    private void afterOutputTaken(Slot output) {
+    // 终端产物进玩家背包。网络中其他玩家存入同类物品不算本次合成。
+    private long playerCount(ItemStack expected) {
+        long count = 0;
+        for (ItemStack stack : Minecraft.getInstance().player.getInventory().items) {
+            if (ItemStack.isSameItemSameComponents(stack, expected)) {
+                count += stack.getCount();
+            }
+        }
+        return count;
+    }
+
+    private void afterOutputTaken(Slot output, long gain) {
         if (done) {
             return;
         }
@@ -337,7 +319,7 @@ public final class ClientCraftChain {
             if (!repeat && !force) {
                 // V 定量：累计目标产物数量（按**实际增量**——CRAFT_SHIFT 批量可能一次一组，
                 // 超量部分留在背包），达到 targetAmount 即停
-                remainingTarget -= Math.max(1, lastOutputGain);
+                remainingTarget -= gain;
                 if (remainingTarget <= 0) {
                     MessageOverlay.show(Component.literal("合成成功: " + name), true);
                     done = true;
@@ -388,27 +370,26 @@ public final class ClientCraftChain {
         if (repeat || force) {
             batches = lookaheadBatches();
         } else {
-            batches = Math.max(1, (remainingTarget + goalOutputPerCraft() - 1) / goalOutputPerCraft());
+            batches = CraftingRules.batches(remainingTarget, goalOutputPerCraft());
         }
+        return missingOutput(currentRecipe, batches);
+    }
+
+    private long missingOutput(EmiRecipe producer, long batches) {
         long maxNeed = 0;
-        try {
-            for (EmiIngredient input : goalRecipe.getInputs()) {
-                if (input.isEmpty()) {
-                    continue;
-                }
-                long need = totalNeedOf(goalRecipe, input) * batches;
-                long have = CraftInventory.count(goalRecipe, input);
-                if (have >= need) {
-                    continue;
-                }
-                for (EmiStack out : currentRecipe.getOutputs()) {
-                    if (matKey(out).equals(matKey(input))) {
-                        maxNeed = Math.max(maxNeed, need - have);
-                        break;
-                    }
+        for (var required : inventory.requirements(goalRecipe)) {
+            EmiIngredient input = required.ingredient();
+            long missing = required.amount() * batches - inventory.count(input);
+            if (missing <= 0) {
+                continue;
+            }
+            for (EmiStack out : producer.getOutputs()) {
+                if (input.getEmiStacks().stream().anyMatch(member ->
+                        ItemStack.isSameItemSameComponents(member.getItemStack(), out.getItemStack()))) {
+                    maxNeed = Math.max(maxNeed, missing);
+                    break;
                 }
             }
-        } catch (Exception ignored) {
         }
         return maxNeed;
     }
@@ -443,7 +424,7 @@ public final class ClientCraftChain {
     /**
      * 当前配方一次放料可连续合成的**批次数**（普通界面批量，放 B 份材料进合成格后
      * QUICK_MOVE 触发 vanilla shift 快速合成 B 批）：目标步 = lookahead 剩余批；
-     * 中间步 = 目标还缺该中间产物 ÷ 单批输出。上限 {@link #MAX_BATCH_LOOKAHEAD}（每格堆叠安全）。
+     * 中间步按需求与单次产出向上取整，上限 {@link CraftingRules#MAX_BATCHES}。
      */
     private int batchAmount() {
         long batches;
@@ -451,20 +432,13 @@ public final class ClientCraftChain {
             batches = lookaheadBatches();
         } else {
             long perCraft = outputAmountOf(currentRecipe);
-            batches = perCraft <= 0 ? 1 : Math.max(1, (intermediateRemaining() + perCraft - 1) / perCraft);
+            batches = CraftingRules.batches(intermediateRemaining(), perCraft);
         }
-        return (int) Math.max(1, Math.min(batches, MAX_BATCH_LOOKAHEAD));
+        return (int) Math.max(1, Math.min(batches, CraftingRules.MAX_BATCHES));
     }
 
-    /** 取走结果槽物品（分阶段，配合 onShowEnd 的背包数量验证）：
-     *  <ul>
-     *   <li>retries==0：QUICK_MOVE（shift，服务端自动堆叠到背包）——优先，成功后不再走后续阶段；</li>
-     *   <li>retries==1：PICKUP 手动拾起 + 放回背包空槽（shift 无效的模组槽）；</li>
-     *   <li>retries>=2：handler.craft fallback（AE2/精妙背包等 override 取产物）。</li>
-     *  </ul>
-     *  每次只做一个阶段，onShowEnd 用"背包数量增加"验证；未增加才进入下一阶段。
-     *  这样 QUICK_MOVE 生效时（堆叠）不会被后续 fallback 干扰产生第二份不堆叠的产物。 */
-    private void takeOutput(Slot output) {
+    /** 普通界面依次尝试快速移动、拾取、模组 handler。终端只发一次 action。 */
+    private void takeOutput(Slot output, int stage) {
         if (output == null || !output.hasItem()) {
             return;
         }
@@ -476,8 +450,6 @@ public final class ClientCraftChain {
             int idx = findMenuSlotIndex(output);
             if (idx >= 0) {
                 boolean shiftBatch = useShiftBatch();
-                com.cancan.emibettersynthesischain.EMIBettersynthesischain.LOGGER.info(
-                        "EBS AE2 takeOutput: shiftBatch={} recipe={}", shiftBatch, currentRecipe.getId());
                 Ae2Support.takeOutput(menu, idx, shiftBatch);
                 // CRAFT_SHIFT/CRAFT_ITEM 合成后 AE2 会把网络等价材料补回合成格（网络借料设计）→ 立即清格，
                 // 残留材料移回玩家背包，防止"合成后重新填充"（配方材料无法消耗）。
@@ -485,10 +457,10 @@ public final class ClientCraftChain {
             }
             return;
         }
-        if (retries <= 0) {
+        if (stage == 0) {
             // 阶段 0：shift 取走（服务端自动堆叠）
             clickSlot(output, 0, ClickType.QUICK_MOVE);
-        } else if (retries == 1) {
+        } else if (stage == 1) {
             // 阶段 1：手动拾起 → 放回背包空槽
             clickSlot(output, 0, ClickType.PICKUP);
             if (!placeCursorIntoInventory()) {
@@ -733,47 +705,9 @@ public final class ClientCraftChain {
         }
     }
 
-    /** 材料去重键：标签用 tag:id；物品用 id#组件哈希（与树/库存计数一致）。 */
-    private static String matKey(EmiIngredient ing) {
-        if (ing instanceof TagEmiIngredient tag) {
-            var loc = tag.key.location();
-            return "tag:" + loc;
-        }
-        var stacks = ing.getEmiStacks();
-        if (stacks.isEmpty()) {
-            return "";
-        }
-        EmiStack s = stacks.get(0);
-        String id = s.getId() == null ? "" : s.getId().toString();
-        ItemStack it = s.getItemStack();
-        if (it != null && !it.isEmpty()) {
-            id += "#" + Integer.toHexString(ItemStack.hashItemAndComponents(it));
-        }
-        return id;
-    }
-
-    /** 该材料在配方中**所有同种输入槽**的总需要量（如 6 个木板槽 → 6，而非单槽 1）。 */
-    private static long totalNeedOf(EmiRecipe recipe, EmiIngredient input) {
-        String k = matKey(input);
-        long total = 0;
-        for (EmiIngredient in : recipe.getInputs()) {
-            if (in.isEmpty()) {
-                continue;
-            }
-            if (matKey(in).equals(k)) {
-                total += Math.max(1, in.getAmount());
-            }
-        }
-        return total;
-    }
-
-    /** 数量感知：目标配方在**给定批次数**下所有输入（**同种材料聚合总量 × 批次**）是否足够。 */
-    private boolean goalReadyFor(long batches) {
-        for (EmiIngredient input : goalRecipe.getInputs()) {
-            if (input.isEmpty()) {
-                continue;
-            }
-            if (CraftInventory.count(goalRecipe, input) < totalNeedOf(goalRecipe, input) * batches) {
+    private boolean hasInputs(EmiRecipe recipe, long batches) {
+        for (var input : inventory.requirements(recipe)) {
+            if (inventory.count(input.ingredient()) < input.amount() * batches) {
                 return false;
             }
         }
@@ -793,28 +727,18 @@ public final class ClientCraftChain {
     }
 
     /**
-     * 批量前瞻批次数：V 定量按剩余目标份数换算（上限 {@link #MAX_BATCH_LOOKAHEAD}）；
+     * 批量前瞻批次数：V 定量按剩余目标份数换算（上限 {@link CraftingRules#MAX_BATCHES}）；
      * Shift+V 连续 / Ctrl+V 强制（remainingTarget 无限）用前瞻上限——中间产物一次攒够前瞻量，
      * 目标连续合成，避免每份目标之间反复切换中间/目标配方（需求 13 批量优化）。
      */
     private long lookaheadBatches() {
-        long out = goalOutputPerCraft();
-        long full = Math.max(1, (remainingTarget + out - 1) / out);
-        return Math.min(full, MAX_BATCH_LOOKAHEAD);
+        return CraftingRules.lookahead(remainingTarget, goalOutputPerCraft());
     }
 
     /** 数量感知：当前库存能否直接合成该配方（每个输入按**同种材料聚合总量**判断）。 */
     private boolean canAfford(EmiRecipe recipe) {
         try {
-            for (EmiIngredient input : recipe.getInputs()) {
-                if (input.isEmpty()) {
-                    continue;
-                }
-                if (CraftInventory.count(recipe, input) < totalNeedOf(recipe, input)) {
-                    return false;
-                }
-            }
-            return true;
+            return hasInputs(recipe, 1);
         } catch (Exception e) {
             return false;
         }
@@ -828,71 +752,26 @@ public final class ClientCraftChain {
      * 强制模式：遍历所有缺料输入，返回任一能合成的中间产物（缺料跳过，按单批判断）。
      */
     private EmiRecipe pickNext() {
-        if (force) {
-            if (goalReadyFor(1)) {
+        long batches = force ? 1 : lookaheadBatches();
+        EmiRecipe ready = CraftingRules.chooseBatch(goalRecipe, lastProducer, hasInputs(goalRecipe, batches),
+                hasInputs(goalRecipe, 1), previous -> missingOutput(previous, batches) > 0, this::canAfford);
+        if (ready != null) {
+            if (ready == goalRecipe) {
                 lastProducer = null;
-                return goalRecipe;
             }
-            for (EmiIngredient input : goalRecipe.getInputs()) {
-                if (input.isEmpty()) {
-                    continue;
-                }
-                if (CraftInventory.count(goalRecipe, input) < totalNeedOf(goalRecipe, input)) {
-                    EmiRecipe p = findProducerToCraft(input, 0);
-                    if (p != null) {
-                        lastProducer = p;
-                        return p;
-                    }
-                }
-            }
-            lastProducer = null;
-            return goalRecipe;
-        }
-        // V / Shift+V：批量感知（lookahead 批）
-        long batches = lookaheadBatches();
-        if (goalReadyFor(batches)) {
-            lastProducer = null;
-            return goalRecipe;
-        }
-        // 批量攒料：上次的中间产物仍缺 → 复用（同一配方连续合成，不切换）
-        if (lastProducer != null && producerStillNeeded(lastProducer, batches)) {
-            return lastProducer;
-        }
-        // 找缺料输入（按 lookahead 总需求）的中间配方
-        for (EmiIngredient input : goalRecipe.getInputs()) {
-            if (input.isEmpty()) {
-                continue;
-            }
-            long need = totalNeedOf(goalRecipe, input) * batches;
-            if (CraftInventory.count(goalRecipe, input) < need) {
-                EmiRecipe p = findProducerToCraft(input, 0);
-                if (p != null) {
-                    lastProducer = p;
-                    return p;
-                }
-            }
+            return ready;
         }
         lastProducer = null;
-        return goalRecipe; // 兜底：材料不足 → placeStep 报"材料不足"
-    }
-
-    /** 该中间配方产出的材料是否仍缺（目标剩余 lookahead 批次的输入不足）→ 应继续合成它（批量攒料）。 */
-    private boolean producerStillNeeded(EmiRecipe producer, long batches) {
-        for (EmiIngredient input : goalRecipe.getInputs()) {
-            if (input.isEmpty()) {
-                continue;
-            }
-            long need = totalNeedOf(goalRecipe, input) * batches;
-            if (CraftInventory.count(goalRecipe, input) >= need) {
-                continue; // 该目标输入已够
-            }
-            for (EmiStack out : producer.getOutputs()) {
-                if (matKey(out).equals(matKey(input))) {
-                    return true;
+        for (var input : inventory.requirements(goalRecipe)) {
+            if (inventory.count(input.ingredient()) < input.amount() * batches) {
+                EmiRecipe producer = findProducerToCraft(input.ingredient(), 0);
+                if (producer != null) {
+                    lastProducer = producer;
+                    return producer;
                 }
             }
         }
-        return false;
+        return null;
     }
 
     /** 需求 16：配方存在**不可计数输入**（虚拟/自定义栈，无物品表示）→ 任何库存都放不了料，
@@ -963,11 +842,9 @@ public final class ClientCraftChain {
         }
         ancestors.add(producer);
         EmiRecipe found = null;
-        for (EmiIngredient sub : producer.getInputs()) {
-            if (sub.isEmpty()) {
-                continue;
-            }
-            if (CraftInventory.count(goalRecipe, sub) < totalNeedOf(producer, sub)) {
+        for (var input : inventory.requirements(producer)) {
+            EmiIngredient sub = input.ingredient();
+            if (inventory.count(sub) < input.amount()) {
                 // 缺料的子材料：若是 tag，遍历其具体成员找可合成的（BoM.getRecipe(tag) 恒 null，
                 // 不能直接递归 tag）；若是具体物品，直接递归。
                 if (sub instanceof TagEmiIngredient tag) {
@@ -988,18 +865,8 @@ public final class ClientCraftChain {
                 break;
             }
         }
-        if (found == null) {
-            boolean allPresent = true;
-            for (EmiIngredient sub : producer.getInputs()) {
-                if (!sub.isEmpty()
-                        && CraftInventory.count(goalRecipe, sub) < totalNeedOf(producer, sub)) {
-                    allPresent = false;
-                    break;
-                }
-            }
-            if (allPresent) {
-                found = producer;
-            }
+        if (found == null && canAfford(producer)) {
+            found = producer;
         }
         ancestors.remove(producer);
         return found;
@@ -1023,7 +890,7 @@ public final class ClientCraftChain {
     }
 
     private void fail(boolean show, String text) {
-        if (show) {
+        if (show && Config.AUTO_CRAFT_FAILURE_MESSAGES.get()) {
             MessageOverlay.show(Component.literal(text), false);
         } else {
             com.cancan.emibettersynthesischain.EMIBettersynthesischain.LOGGER.debug("EBS auto-craft (quiet stop): {}", text);

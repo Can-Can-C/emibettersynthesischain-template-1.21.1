@@ -29,7 +29,8 @@ NeoForge 1.21.1 / EMI 1.1.24 的 **EMI 附属 mod**：重写 EMI 的配方树（
 - **V/Shift+V/Ctrl+V 只在树模式下、悬停最终产物时生效**；非树模式或悬停中间材料/收藏夹其它物品按 V 无反应。
 - 仅**工作台配方**（`CraftingRecipe`）自动合成；烧炼/锻造/模组机器一律不合成（非工作台默认配方提示"该配方无法在工作台内进行"）；3×3 配方需打开工作台或 AE2 合成终端。
 - **纯客户端**：放料复用 EMI `clientFill`（批量堆叠），**服务端无需安装本 mod**；支持注册过 EMI handler 的模组界面（精妙背包合成插件等）。
-- 树标红跟随**当前界面库存**（AE2 终端里看树 = 网络 + 背包）。
+- 树标红跟随当前界面库存。要把 AE2 网络库存纳入材料统计和合成预检，请在 EMI 设置中打开“检测 AE2 网络存储”。
+- 定量合成按实际收到的目标产物扣减数量。结果槽迟迟没有出现预期产物或取出后库存没有增加时，任务会超时停止。
 
 ## 配置
 
@@ -43,6 +44,7 @@ NeoForge 1.21.1 / EMI 1.1.24 的 **EMI 附属 mod**：重写 EMI 的配方树（
 | `treeTreeGap` | 8 | 树间垂直间距（px） |
 | `treeByproductGap` | 6 | 副产物区上方间距（px） |
 | `treeRedMarking` | true | 悬停树时材料不足节点是否标红 |
+| `treeAeStorageCheck` | false | 在 ME 终端合并读取网络存储和玩家库存 |
 | `treeGoalSide` | right | 产物列在左还是右（默认右） |
 | `treeBackgroundTransparent` | true | 合成树背景是否透明（默认透明；关闭恢复深色） |
 | `treeNumberScale` | 0.5 | 图标上数字（数量/拥有量/流体用量）缩放倍数 |
@@ -57,6 +59,7 @@ NeoForge 1.21.1 / EMI 1.1.24 的 **EMI 附属 mod**：重写 EMI 的配方树（
 ## 构建 / 运行
 
 - 编译：`./gradlew build`（必须 BUILD SUCCESSFUL）
+- 合成逻辑回归测试可用 `./gradlew :common:craftingRegression` 单独运行，也会随 `build` 执行。
 - 试玩：`./gradlew runClient`
 - 依赖：EMI 为**本地 jar**（`libs/emi-1.1.24+1.21.1+neoforge.jar`）；AE2、Productive Bees 为**可选编译依赖**（`libs/appliedenergistics2-19.2.17.jar`、`libs/productivebees-1.21.1-13.13.3.jar` 均 compileOnly，运行时 mod 放 `run/mods`，未装对应 mod 功能自动跳过）；NeoForge 1.21.1（范围 `[21.0.0,)`）。
 

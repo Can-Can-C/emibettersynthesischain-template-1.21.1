@@ -1,6 +1,9 @@
 package com.cancan.emibettersynthesischain.client;
 
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 import dev.emi.emi.api.recipe.EmiRecipe;
 import dev.emi.emi.api.recipe.EmiPlayerInventory;
@@ -8,11 +11,11 @@ import dev.emi.emi.api.recipe.handler.EmiRecipeHandler;
 import dev.emi.emi.api.recipe.handler.StandardRecipeHandler;
 import dev.emi.emi.api.stack.EmiIngredient;
 import dev.emi.emi.api.stack.EmiStack;
+import dev.emi.emi.api.stack.TagEmiIngredient;
 import dev.emi.emi.registry.EmiRecipeFiller;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
-import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.Slot;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 
 /**
@@ -22,6 +25,62 @@ import net.minecraft.world.item.ItemStack;
  */
 public final class CraftInventory {
     private CraftInventory() {
+    }
+
+    /** 仅在一次决策或同一份树缓存内复用。取物验证始终读取新库存。 */
+    public static final class Snapshot {
+        private final EmiPlayerInventory inventory;
+        private final Map<String, Long> counts = new HashMap<>();
+        private final Map<EmiRecipe, List<CraftingRules.Need<EmiIngredient>>> inputs = new IdentityHashMap<>();
+
+        Snapshot(EmiPlayerInventory inventory) {
+            this.inventory = inventory;
+        }
+
+        long count(EmiIngredient ingredient) {
+            return counts.computeIfAbsent(key(ingredient), unused -> CraftInventory.count(inventory, ingredient));
+        }
+
+        List<CraftingRules.Need<EmiIngredient>> requirements(EmiRecipe recipe) {
+            return inputs.computeIfAbsent(recipe, r -> CraftingRules.requirements(r.getInputs(),
+                    EmiIngredient::isEmpty, CraftInventory::key, EmiIngredient::getAmount));
+        }
+    }
+
+    /** 材料去重键：标签用 tag:id；物品/流体用其资源 id + 组件哈希（区分不同 NBT 物品如药水）。
+     *  Productive Bees 蜜蜂（虚拟 BeeEmiStack 或蜂笼物品）统一用 {@code bee:<品种>}——不同品种分开。 */
+    static String key(EmiIngredient content) {
+        if (content == null) {
+            return "";
+        }
+        if (content instanceof TagEmiIngredient tag) {
+            ResourceLocation loc = tag.key.location();
+            return loc == null ? "tag:?" : "tag:" + loc;
+        }
+        List<EmiStack> stacks = content.getEmiStacks();
+        if (stacks.isEmpty()) {
+            return "";
+        }
+        EmiStack first = stacks.get(0);
+        // Productive Bees 蜜蜂品种 EmiStack（getItemStack 空）
+        ResourceLocation beeType = ProductiveBeesSupport.beeTypeOf(first);
+        if (beeType != null) {
+            return "bee:" + beeType;
+        }
+        ResourceLocation id = first.getId();
+        String base = id == null ? "" : id.toString();
+        ItemStack item = first.getItemStack();
+        if (item != null && !item.isEmpty()) {
+            // 蜂笼物品（装 Productive Bees 蜜蜂）→ 与蜜蜂品种同 key
+            ResourceLocation cageBee = ProductiveBeesSupport.beeTypeOfStack(item);
+            if (cageBee != null) {
+                return "bee:" + cageBee;
+            }
+            // 同 id 不同组件（不同药水/时长/附魔）分开，避免自环死循环。
+            // 必须用 hashItemAndComponents（含组件），不能用 item.hashCode()（身份哈希，每次不同）
+            return base + "#" + Integer.toHexString(ItemStack.hashItemAndComponents(item));
+        }
+        return base;
     }
 
     /** 当前屏幕库存快照（无屏幕/无 handler → 玩家背包）。不依赖具体配方，供树检测使用。 */

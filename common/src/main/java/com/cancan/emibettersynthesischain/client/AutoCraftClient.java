@@ -1,32 +1,18 @@
 package com.cancan.emibettersynthesischain.client;
 
-import java.util.List;
-
 import org.lwjgl.glfw.GLFW;
 
 import com.cancan.emibettersynthesischain.Config;
-import com.cancan.emibettersynthesischain.EMIBettersynthesischain;
-import com.cancan.emibettersynthesischain.client.IEmiInternal;
-import com.cancan.emibettersynthesischain.client.InternalHelperImpl;
-import com.cancan.emibettersynthesischain.client.TreeMode;
-import com.cancan.emibettersynthesischain.client.TreeRenderer;
 
-import dev.emi.emi.api.EmiApi;
 import dev.emi.emi.api.recipe.EmiRecipe;
-import dev.emi.emi.api.recipe.EmiRecipeManager;
-import dev.emi.emi.api.stack.EmiStack;
-import dev.emi.emi.api.stack.EmiStackInteraction;
+import dev.emi.emi.api.recipe.handler.StandardRecipeHandler;
 import dev.emi.emi.api.widget.Bounds;
-import dev.emi.emi.bom.BoM;
 import dev.emi.emi.registry.EmiRecipeFiller;
-import dev.emi.emi.screen.EmiScreenManager;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.world.inventory.Slot;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.neoforged.neoforge.client.event.InputEvent;
@@ -40,11 +26,7 @@ public final class AutoCraftClient {
             "key.emibettersynthesischain.auto_craft", org.lwjgl.glfw.GLFW.GLFW_KEY_V,
             "category.emibettersynthesischain");
 
-    /** 单次合成数量改为**每树独立**（存 TreeManager 每条目，会话内默认 1）。 */
     private static final int AMOUNT_MAX = 999;
-
-    /** 最近一次树悬停命中的树 index（-1 = 未命中；V 键与 ± 键用它取该树数量）。 */
-    private static int hoveredTreeIndex = -1;
 
     /** 调节**指定树**的单次合成数量：dir=±1；Ctrl=翻倍/减半，Shift=±10，否则 ±1。钳制 1-999。 */
     public static void adjustAmount(int treeIndex, int dir, int mods) {
@@ -82,10 +64,14 @@ public final class AutoCraftClient {
         // 树模式下 +/- 调节**悬停树**的单次合成数量（搜索框输入时不触发）
         boolean plusMinus = key == GLFW.GLFW_KEY_EQUAL || key == GLFW.GLFW_KEY_MINUS
                 || key == GLFW.GLFW_KEY_KP_ADD || key == GLFW.GLFW_KEY_KP_SUBTRACT;
-        if (TreeMode.isActive() && plusMinus && hoveredTreeIndex >= 0
-                && (mc.screen == null || !(mc.screen.getFocused() instanceof EditBox))) {
+        if (TreeMode.isActive() && plusMinus && mc.screen != null
+                && !(mc.screen.getFocused() instanceof EditBox)) {
+            TreeRenderer.Hit hit = hoveredGoal(mc);
+            if (hit == null) {
+                return;
+            }
             boolean up = key == GLFW.GLFW_KEY_EQUAL || key == GLFW.GLFW_KEY_KP_ADD;
-            adjustAmount(hoveredTreeIndex, up ? 1 : -1, event.getModifiers());
+            adjustAmount(hit.treeIndex(), up ? 1 : -1, event.getModifiers());
             return;
         }
         if (key != KEY.getKey().getValue()) {
@@ -109,12 +95,12 @@ public final class AutoCraftClient {
         if (mc.screen.getFocused() instanceof EditBox) {
             return; // 正在输入文字，不触发
         }
-        ItemStack hovered = getHoveredStack();
-        if (hovered.isEmpty()) {
-            showFail("请先悬停要合成的物品");
+        TreeRenderer.Hit hit = hoveredGoal(mc);
+        if (hit == null) {
             return;
         }
-        EmiRecipe recipe = findCraftingRecipe(hovered);
+        // 执行树所展示的最后一步配方，避免同产物的另一配方消耗不同材料。
+        EmiRecipe recipe = hit.producer();
         RecipeHolder<?> holder = recipe == null ? null : recipe.getBackingRecipe();
         if (holder == null || !(holder.value() instanceof CraftingRecipe)) {
             showFail("该物品无法自动合成（仅工作台配方）");
@@ -126,7 +112,7 @@ public final class AutoCraftClient {
             return;
         }
         // V 定量：传当前悬停树的"单次合成数量"（Shift+V 连续 / Ctrl+V 强制在链条内自动忽略数量限制）
-        long target = hoveredTreeIndex >= 0 ? TreeManager.INSTANCE.getAmount(hoveredTreeIndex) : 1;
+        long target = TreeManager.INSTANCE.getAmount(hit.treeIndex());
         ClientCraftChain.start(recipe, repeat, force, target);
     }
 
@@ -137,7 +123,8 @@ public final class AutoCraftClient {
         if (!(mc.screen instanceof AbstractContainerScreen)) {
             return false;
         }
-        return EmiRecipeFiller.getFirstValidHandler(recipe, (AbstractContainerScreen) mc.screen) != null;
+        return EmiRecipeFiller.getFirstValidHandler(recipe, (AbstractContainerScreen) mc.screen)
+                instanceof StandardRecipeHandler<?>;
     }
 
     /** 无法合成的红字提示（可在 EMI 设置页关闭）。 */
@@ -147,98 +134,23 @@ public final class AutoCraftClient {
         }
     }
 
-    private static ItemStack getHoveredStack() {
-        // V 键只在**树模式下、悬停合成树最终产物**时生效；
-        // 非树模式或任何其它位置（物品栏/收藏夹/EMI 悬停等）按 V 都无反应
+    private static TreeRenderer.Hit hoveredGoal(Minecraft mc) {
         if (!TreeMode.isActive()) {
-            return ItemStack.EMPTY;
-        }
-        return getTreeHoveredStack();
-    }
-
-    /** 树模式下，鼠标所在树节点对应的物品（最终产物/材料；标签取首个成员；流体返回空）。 */
-    private static ItemStack getTreeHoveredStack() {
-        try {
-            IEmiInternal helper = InternalHelperImpl.INSTANCE;
-            Bounds bounds = helper.getFavoritesPanelBounds();
-            if (bounds == null) {
-                hoveredTreeIndex = -1;
-                return ItemStack.EMPTY;
-            }
-            Minecraft mc = Minecraft.getInstance();
-            double scale = mc.getWindow().getGuiScale();
-            int mx = (int) Math.round(mc.mouseHandler.xpos() / scale);
-            int my = (int) Math.round(mc.mouseHandler.ypos() / scale);
-            TreeRenderer.Hit hit = TreeRenderer.hitTest(bounds.x(), bounds.y(), bounds.width(), bounds.height(),
-                    helper.buildTrees(), mx, my);
-            if (hit == null || hit.content() == null || hit.content().isEmpty()) {
-                hoveredTreeIndex = -1;
-                return ItemStack.EMPTY;
-            }
-            hoveredTreeIndex = hit.treeIndex();
-            // V 键只对合成树中的**最终产物**（goal）有效——中间材料/副产物不可自动合成
-            if (!hit.isGoal()) {
-                return ItemStack.EMPTY;
-            }
-            // 已解析标签 → 用玩家选择的物品
-            if (hit.resolvedTo() != null && !hit.resolvedTo().isEmpty()) {
-                var rs = hit.resolvedTo().getEmiStacks();
-                if (!rs.isEmpty()) {
-                    ItemStack s = rs.get(0).getItemStack();
-                    if (s != null && !s.isEmpty() && findCraftingRecipe(s) != null) {
-                        return s;
-                    }
-                }
-            }
-            // 否则：优先取"材料够"的成员，其次第一个有工作台配方的成员（标签如"任意木板"）
-            ItemStack fallback = ItemStack.EMPTY;
-            var stacks = hit.content().getEmiStacks();
-            for (var es : stacks) {
-                ItemStack s = es.getItemStack();
-                if (s == null || s.isEmpty()) {
-                    continue;
-                }
-                EmiRecipe r = findCraftingRecipe(s);
-                if (r == null) {
-                    continue;
-                }
-                if (CraftInventory.canCraft(r)) {
-                    return s;
-                }
-                if (fallback.isEmpty()) {
-                    fallback = s;
-                }
-            }
-            return fallback;
-        } catch (Exception e) {
-            return ItemStack.EMPTY;
-        }
-    }
-
-    private static EmiRecipe findCraftingRecipe(ItemStack stack) {
-        EmiStack emi = EmiStack.of(stack);
-        // 玩家"设为默认配方"优先（尊重其选择）
-        try {
-            EmiRecipe def = BoM.getRecipe(emi);
-            if (def != null && isWorkbenchCraft(def)) {
-                return def;
-            }
-        } catch (Exception ignored) {
-        }
-        EmiRecipeManager manager = EmiApi.getRecipeManager();
-        if (manager == null) {
             return null;
         }
-        for (EmiRecipe r : manager.getRecipesByOutput(emi)) {
-            if (isWorkbenchCraft(r)) {
-                return r;
-            }
+        IEmiInternal helper = InternalHelperImpl.INSTANCE;
+        Bounds bounds = helper.getFavoritesPanelBounds();
+        if (bounds == null) {
+            return null;
         }
-        return null;
-    }
-
-    private static boolean isWorkbenchCraft(EmiRecipe recipe) {
-        RecipeHolder<?> holder = recipe.getBackingRecipe();
-        return holder != null && holder.value() instanceof CraftingRecipe;
+        double scale = mc.getWindow().getGuiScale();
+        int mx = (int) (mc.mouseHandler.xpos() / scale);
+        int my = (int) (mc.mouseHandler.ypos() / scale);
+        if (!bounds.contains(mx, my)) {
+            return null;
+        }
+        TreeRenderer.Hit hit = TreeRenderer.hitTest(bounds.x(), bounds.y(), bounds.width(), bounds.height(),
+                helper.buildTrees(), mx, my);
+        return hit != null && hit.isGoal() ? hit : null;
     }
 }

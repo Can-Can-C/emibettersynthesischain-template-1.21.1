@@ -36,6 +36,9 @@ public interface IEmiInternal {
 
     /** 为 {@link TreeManager} 中所有已加入物品递归构建合成树（任意配方类型，含烧炼/机器等）。 */
     List<TreeData> buildTrees();
+    /** 与最近一次 buildTrees 返回值对应的同一份库存。 */
+    CraftInventory.Snapshot treeInventory();
+
 
     /** 指定对象是否为"收藏"侧边栏面板。 */
     boolean isFavoritesPanel(Object panel);
