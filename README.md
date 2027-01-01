@@ -1,6 +1,15 @@
-# EMI Better Synthesis Chain
+# Better Synthesis Chain · EMI / JEI
 
-NeoForge 1.21.1 / EMI 1.1.24 的 **EMI 附属 mod**：重写 EMI 的配方树（合成树）展示，并新增"悬停即自动合成"。
+Minecraft 1.21.1 · NeoForge · Java 21。按使用的配方查看器选一个客户端附属。
+
+| 配方查看器 | 附属文件 | 构建命令 |
+|---|---|---|
+| JEI 19.21.2.313 至 19.x | `jei-better-synthesis-chain-1.21.1-*.jar` | `./gradlew :jei:build` |
+| EMI 1.1.24 | `emibettersynthesischain-*.jar` | `./gradlew :neoforge:build` |
+
+**[JEI 独立版安装与操作](jei/README.md)**。只需安装 JEI、该 JEI 版本声明的前置和 JEI 版附属。悬停物品按 G 添加目标，打开背包或工作台，悬停左侧目标按 V 合成。无需安装 EMI。
+
+下文介绍 **EMI 版**，其中 AE2、蜜蜂、流体和 EMI 设置仅适用于这一版。
 
 ## 功能
 
@@ -60,7 +69,7 @@ NeoForge 1.21.1 / EMI 1.1.24 的 **EMI 附属 mod**：重写 EMI 的配方树（
 
 - 编译：`./gradlew build`（必须 BUILD SUCCESSFUL）
 - 合成逻辑回归测试可用 `./gradlew :common:craftingRegression` 单独运行，也会随 `build` 执行。
-- 试玩：`./gradlew runClient`
+- 试玩 EMI 版用 `./gradlew :neoforge:runClient`，JEI 版用 `./gradlew :jei:runJeiClient`。
 - 依赖：EMI 为**本地 jar**（`libs/emi-1.1.24+1.21.1+neoforge.jar`）；AE2、Productive Bees 为**可选编译依赖**（`libs/appliedenergistics2-19.2.17.jar`、`libs/productivebees-1.21.1-13.13.3.jar` 均 compileOnly，运行时 mod 放 `run/mods`，未装对应 mod 功能自动跳过）；NeoForge 1.21.1（范围 `[21.0.0,)`）。
 
 ## 文档

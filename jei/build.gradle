@@ -1,0 +1,66 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.143'
+}
+
+group = 'com.cancan.jeichain'
+version = rootProject.mod_version
+base { archivesName = "jei-better-synthesis-chain-${rootProject.minecraft_version}" }
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+repositories {
+    maven {
+        url = 'https://maven.blamejared.com'
+        content { includeGroup 'mezz.jei' }
+    }
+}
+
+neoForge {
+    version = rootProject.neo_version
+    parchment {
+        mappingsVersion = rootProject.parchment_mappings_version
+        minecraftVersion = rootProject.parchment_minecraft_version
+    }
+    runs {
+        jeiClient {
+            client()
+            gameDirectory = project.file('run')
+        }
+    }
+    mods {
+        jeichain { sourceSet(sourceSets.main) }
+    }
+}
+
+// Independent classpath: no common/NeoForge platform project, EMI mixins or bundled JEI.
+dependencies {
+    def jei = "mezz.jei:jei-${rootProject.minecraft_version}-neoforge:19.21.2.313"
+    compileOnly(jei) { transitive = false }
+    runtimeOnly(jei) { transitive = false }
+}
+
+processResources {
+    inputs.property('version', project.version)
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(version: project.version)
+    }
+}
+
+sourceSets {
+    regression {
+        compileClasspath = sourceSets.main.output + configurations.compileClasspath
+        runtimeClasspath = output + files(tasks.named('jar')) + configurations.runtimeClasspath
+    }
+}
+def regression = tasks.register('jeiRegression', JavaExec) {
+    classpath = sourceSets.regression.runtimeClasspath
+    mainClass = 'com.cancan.jeichain.PlannerRegression'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+def isolation = tasks.register('jeiIsolation', JavaExec) {
+    classpath = sourceSets.regression.runtimeClasspath
+    mainClass = 'com.cancan.jeichain.StandaloneRegression'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    workingDir = layout.buildDirectory.get().asFile
+}
+tasks.named('check') { dependsOn regression, isolation }
