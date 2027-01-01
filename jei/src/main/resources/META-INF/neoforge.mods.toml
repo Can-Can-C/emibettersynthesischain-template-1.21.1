@@ -1,0 +1,29 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="jeichain"
+version="${version}"
+displayName="JEI Better Synthesis Chain"
+displayTest="IGNORE_SERVER_VERSION"
+description='''Track multiple crafting goals, inspect material requirements and craft from the inventory or crafting table using JEI.'''
+
+[[dependencies.jeichain]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+side="CLIENT"
+
+[[dependencies.jeichain]]
+modId="neoforge"
+type="required"
+versionRange="[21.1,22)"
+side="CLIENT"
+
+[[dependencies.jeichain]]
+modId="jei"
+type="required"
+versionRange="[19.21.2.313,20)"
+ordering="AFTER"
+side="CLIENT"
